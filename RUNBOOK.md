@@ -247,7 +247,7 @@ sed -i 's|^restrict,port-forwarding |restrict,port-forwarding,command="/home/<US
    `RemoteForward` 兩個數字都保持 47355——那是**對方那台的** 127.0.0.1，各自獨立，不會互相搶。
 2. **`start-pet.cmd`**：抄那一對兩行，`DESK_PET_LOCK` 換一個沒人用的（現在用了 47320、47319）。
    **這步最容易漏**：兩台共用一個鎖的話，第二支看守會起不來，而且畫面上什麼都看不出來——
-   只有 `tunnel.log` 會說「鎖 47320 有人占著」。
+   只有 `tunnel.log` 會說「鎖 47320 被 `desk-pet-remote` 占著」（同一台重複啟動不會寫，那是正常的）。
 3. **那台的 `authorized_keys`**：照 3.4 貼一次。沒授權的話看守會試三次就收手
    （`tunnel.log` 裡 `Permission denied`），並留下 `tunnel-unauth-<標籤>` 記號：
    排程再怎麼叫，它也要等三十分鐘才再試一次——不然每十分鐘刷八行，會把別台的歷史輪替掉。
@@ -312,7 +312,7 @@ Get-Content $env:USERPROFILE\.claude\desk-pet\collector.log -Tail 10 -Encoding U
 | Claude 的 SSH 工作階段沒上鏡 | mod 在 SSH 工作階段不報狀態（已驗，見 3.5） | 目前沒解，別裝 watcher |
 | 狀態停在舊的不動 | 那端掛了沒送 `gone` | 30 分鐘後自動退場，或直接砍 `sessions\*.json` |
 | 看守活著、隧道一直沒起來 | 那台還沒授權金鑰（`tunnel.log` 會有 `Permission denied`） | 照 3.4 在那台貼一次，再跑 `start-pet.cmd` |
-| 少一支看守，而且沒聲沒息 | 兩台用到同一個鎖端口 | `tunnel.log` 找「鎖 … 有人占著」；改 `start-pet.cmd` 的 `DESK_PET_LOCK` |
+| 少一支看守，而且沒聲沒息 | 兩台用到同一個鎖端口 | `tunnel.log` 找「鎖 … 被 … 占著」；改 `start-pet.cmd` 的 `DESK_PET_LOCK` |
 | 改了設定卻沒效果 | **ssh 只在啟動時讀設定** | 砍掉 `ssh -N` 行程，看守會用新設定重拉 |
 | 開機後隧道一直搶不到 | 上次關機時留下的殘骸還占著埠 | 遠端跑 `fix-tunnel.sh`；看守會在 8 秒內接手 |
 

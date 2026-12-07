@@ -35,6 +35,7 @@ FIX_GAP = 300              # 两次清之间至少隔这么久
 NO_WINDOW = 0x08000000     # CREATE_NO_WINDOW：别闪黑窗
 SSH = os.environ.get('DESK_PET_SSH') or 'ssh'   # 想指定别的 ssh 执行档就设这个
 UNAUTH = os.path.join(RUN_DIR, 'tunnel-unauth-%s' % TAG)   # 这台还没授权的记号
+LOCK_OWNER = os.path.join(RUN_DIR, 'tunnel-lock-%d' % LOCK_PORT)   # 这个锁现在是谁的
 UNAUTH_QUIET = 1800       # 记号还新就静静退出：排程每 10 分钟会叫一次，不然日志会被刷掉
 
 
@@ -141,14 +142,36 @@ def watch(proc):
 
 
 def take_lock():
+    """一台远端一支看守，bind 一个端口当单例锁（一台一个，见 start-pet.cmd）。
+
+    抢不到的时候要分得出两种情况，不然正常的那种会把日志刷掉 —— 排程每 10 分钟叫一次，
+    两支各写一行就是一天 288 行，五天刷掉一轮，真事撑不过十天（2026-12-07 量到的）：
+      * 同一台已经有一支在看 —— 正常，安静退出。
+      * 别台用到了同一个锁端口 —— 那台的看守永远起不来，这个一定要讲。
+    所以拿到锁的那支把自己的 host 写进 LOCK_OWNER，抢不到的读那个档来认人；
+    读不到或对不上就宁可记一行（讲太多，总比默默少一支看守好）。
+    """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(('127.0.0.1', LOCK_PORT))
-        return s
     except OSError:
         s.close()
-        log('锁 %d 有人占着，这支不起来（这台已经有一支在看了，或是两台用到同一个锁端口）' % LOCK_PORT)
-        sys.exit(0)
+        try:
+            with open(LOCK_OWNER, encoding='utf-8') as f:
+                owner = f.read().strip()
+        except OSError:
+            owner = ''
+        if owner != HOST:
+            log('锁 %d 被 %s 占着，这支起不来 —— 两台不能共用一个锁端口，'
+                '改 start-pet.cmd 里的 DESK_PET_LOCK。' % (LOCK_PORT, owner or '不知道是谁'))
+        sys.exit(0)        # 同一台已经有一支在看了：排程每 10 分钟会来一次，不吵
+    try:
+        # 给抢不到的那支认人用。行程被砍的话这个档会留着，所以只在 bind 失败时才去信它。
+        with open(LOCK_OWNER, 'w', encoding='utf-8') as f:
+            f.write(HOST)
+    except OSError:
+        pass
+    return s
 
 
 def main():
