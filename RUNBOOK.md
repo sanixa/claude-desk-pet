@@ -49,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File <安裝目錄>\check.ps1
 | Windows | 隧道本體 | `ssh -N desk-pet-remote`、`ssh -N desk-pet-remote2` |
 | Windows | 本機 Cursor 的 hook | `~\.cursor\hooks.json` → `adapters\cursor-pet.py` |
 | 遠端 | Cursor 的 hook | `~/.cursor/hooks.json` → `~/.cursor/desk-pet/report.sh` |
-| 遠端 | opencode 的 plugin | `~/.config/opencode/plugins/desk-pet.js` |
+| 遠端 | opencode 的 plugin | 2.x：`~/.config/opencode/plugins/desk-pet/index.js`<br>1.x：`~/.config/opencode/plugins/desk-pet.js` |
 | Windows | 開機自動啟動 | `Startup\Desk Pet.lnk` → `autostart.vbs` |
 
 佔用的埠：**47355** 收集器（每台遠端的 127.0.0.1:47355 都轉到這一個）、47321 桌寵單例鎖、
@@ -162,14 +162,24 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.C
 curl --noproxy '*' -fsS http://127.0.0.1:47355/install-opencode | sh
 ```
 
-裝到 `~/.config/opencode/plugins/desk-pet.js`，然後**重開 opencode**——plugin 只在啟動時載入。
+腳本會自己看 `opencode --version` 挑位置——**放錯了不會報錯，是安靜地不載入**（2026-12-07 實測）：
+
+| 版本 | 裝到哪 |
+|---|---|
+| 2.x | `~/.config/opencode/plugins/desk-pet/index.js`（只認目錄，而且只認 `index`） |
+| 1.x | `~/.config/opencode/plugins/desk-pet.js` |
+| 問不到版本 | 兩邊都放（對方那邊會忽略，不會打架） |
+
+然後**重開 opencode**——plugin 只在啟動時載入。
 
 腳本會先用 curl 直接送一筆測試狀態，所以就算 plugin 沒載入，你也先知道管路通不通。
 之後看 `~/.config/opencode/desk-pet.log`：
 
-- 第一行「挂上了：POST …」= plugin 真的被載入了
-- 「第一次看到事件 X」= 這版 opencode 有、而我們沒處理的事件（每種只記第一次）
+- 第一行「挂上了（V2 2.2.5）：POST …」= plugin 真的被載入了，括號裡是它認出來的版本
+- 「第一次看到 …」= 這版 opencode 的事件名字和欄位（每種只記第一次），跟我們接的對不上就照著改
 - 「回报失败」= 隧道斷了，跳到第 5 節
+- **整個檔案都是空的** = plugin 根本沒被載入，先確認位置對不對（上面那張表）。
+  不要用 `opencode plugin list` 判斷，它看不到全域目錄的 plugin。
 
 ### 3.2 遠端 Cursor
 
@@ -377,7 +387,7 @@ Windows：停掉行程（第 2 節）、刪 `~\.cursor\hooks.json`、刪 `~\.ssh
 遠端：
 
 ```sh
-rm -rf ~/.cursor/desk-pet ~/.cursor/hooks.json ~/.config/opencode/plugins/desk-pet.js
+rm -rf ~/.cursor/desk-pet ~/.cursor/hooks.json ~/.config/opencode/plugins/desk-pet.js ~/.config/opencode/plugins/desk-pet
 sed -i '/desk-pet-tunnel/d' ~/.ssh/authorized_keys
 ```
 

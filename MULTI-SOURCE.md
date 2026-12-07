@@ -350,38 +350,66 @@ watcher 自己靠 **stdin EOF** 判斷「ssh 沒了該收攤」，免得遠端�
 curl -fsS http://127.0.0.1:47355/install-opencode | sh
 ```
 
-裝到 `~/.config/opencode/plugins/desk-pet.js`（那個目錄裡的 `.ts`/`.js` 會被直接載入，
-**目錄名是複數 `plugins`**；專案層級是 `.opencode/plugins/`）。裝完要**重開 opencode**，plugin 只在啟動時載入。
+裝完要**重開 opencode**，plugin 只在啟動時載入。
 
-| opencode | 桌寵 |
-|---|---|
-| `chat.message` hook | `thinking` 思考中… |
-| `tool.execute.before` | 按工具名判斷 `tool`/`reading`（跟 Cursor 同一套台詞） |
-| `tool.execute.after` | `thinking` 思考中… |
-| `session.status` busy / idle / retry | `thinking` / `waiting` 轮到你啦！/ `error` 重试中… |
-| `session.idle` | `waiting` 轮到你啦！+ 叮咚 |
-| `session.error` | `error`，連三次 → `stone` |
-| `session.compacted` | `thinking` 在整理上下文… |
-| `file.edited` | `tool` 在改 `<檔名>` |
-| `permission.updated` | `waiting` 等你同意…+ 叮咚 |
-| `session.deleted` / `dispose` | 清掉狀態 |
+### opencode 1 和 2 是兩套 API，放錯地方不會報錯
+
+2026-12-07 在本機 opencode **2.2.5** 上實測，踩到三件事（原本只寫 V1，遠端裝了等於沒裝）：
+
+1. **V1 的寫法在 V2 完全不跑。** 官方遷移文件的原話是 "V1 plugin implementations do not run in V2"，
+   「搬個檔案或改個設定」不算遷移。V1 回傳一包 hook 物件，V2 是 `default export` 一個
+   `{ id, setup(ctx) }`，hook 改成在 `setup` 裡向各 domain 註冊。
+2. **V2 只認目錄。** `plugins/desk-pet.js` 這種鬆散檔案**連錯都不報**，就是安靜地沒載入——
+   這是最難查的一種壞法。`plugins/desk-pet/index.js` 才會被撿起來（全域目錄也一樣，
+   實測 `setup` 真的跑了）。順帶一提 `opencode plugin list` **看不到全域目錄的 plugin**，
+   只列專案和設定檔裡的，所以別用它判斷「到底載入了沒」——看 `desk-pet.log`。
+3. **V2 不需要 `@opencode/plugin` 這個依賴。** `default export` 一個普通物件就會被收下
+   （實測 `ctx` 裡 `event.subscribe` / `tool.hook` / `session.hook` 都在）。我們是 `curl | sh` 裝的，
+   遠端不一定能 npm install，所以這點決定了這支 plugin 到底能不能零依賴。
+
+所以同一支檔案給三個入口：V2 讀 `default` 的 `{ id, setup }`，opencode 1.18.29+ 讀同一個物件的
+`server()`，更舊的 V1 讀具名 export 的那個函式。裝機腳本按 `opencode --version` 挑放法
+（1.x → 鬆散檔案，2.x → 目錄式，問不到版本就兩邊都放），換放法時會把舊的那份刪掉。
+
+| 桌寵狀態 | opencode 2.x（實測 2.2.5） | opencode 1.x |
+|---|---|---|
+| `thinking` 思考中… | `session.execution.started`、`session.prompt` hook | `session.status` busy、`chat.message` |
+| `waiting` 轮到你啦！+ 叮咚 | `session.execution.succeeded` | `session.idle`、`session.status` idle |
+| `waiting`（不響鈴） | `session.execution.interrupted`（人自己按停的） | — |
+| `tool`/`reading` 按工具名 | `ctx.tool.hook("execute.before")` | `tool.execute.before` |
+| `error`，連三次 → `stone` | `session.execution.failed` | `session.error` |
+| `error` 重试中… | `session.retry.scheduled` | `session.status` retry |
+| `thinking` 在整理上下文… | `session.compaction.started` | `session.compacted` |
+| `tool` 在改 `<檔名>` | `file.edited` | `file.edited` |
+| `waiting` 等你同意…+ 叮咚 | `permission.asked` | `permission.updated` |
+| 清掉狀態 | `session.deleted`、`setup` 回傳的 cleanup | `session.deleted`、`dispose` |
+
+事件名字是從 2.2.5 的執行檔裡撈出來的，欄位是實測：**V2 的 payload 在 `event.data`，
+沒有 `properties` 這層**（V1 是 `event.properties`），session 事件的 `durable.aggregateID` 也是 sessionID。
+工具那段刻意走 `ctx.tool.hook` 而不是事件流：hook 直接給工具名和參數，事件流裡要自己猜欄位。
 
 三條規矩，順序就是重要性：
 
 1. **絕不丟異常出去**——每個 hook 都包 `try/catch`。桌寵再怎麼壞都不能把 agent 的回合搞斷。
-2. **絕不 `await` 回報**——`fetch` 射出去就不管了。否則隧道斷掉時每個事件都要等 1.2 秒逾時。
+2. **絕不等回報**——請求射出去就不管了。否則隧道斷掉時每個事件都要等 1.2 秒逾時。
 3. **斷了就歇 60 秒**——跟 Cursor 那支一樣的斷路器。
 
 其他細節：
 
-- 同狀態 1.5 秒內連發只送一次（`session.status` busy 會連發）。
+- **回報用 `node:http`，不用 `fetch`。** opencode 跑在 Bun 上，而 Bun 的 `fetch` 認 `$http_proxy`——
+  遠端那台有代理，連 `127.0.0.1` 都會被送去代理然後失敗。同一個坑踩過三次了（`curl` 要
+  `--noproxy '*'`、Python 那支要塞空的 `ProxyHandler`、這支要繞開 `fetch`）。`node:http`
+  從頭到尾不看代理設定。實測：故意把 `http_proxy` 指到死埠，狀態照樣進得來。
+- 同狀態 1.5 秒內連發只送一次（`session.execution.*` 會連發）。
 - `file.edited` 沒有 `sessionID`，算在最近有動作的那個 session 頭上。
 - 檔案被當成兩個 plugin 載入（具名 + default 兩個 export）時只接一次，不會重複回報。
-- **對應表會過時。** API 來源是 `@opencode-ai/plugin` 的 `index.d.ts`（`Hooks`）和
-  `@opencode-ai/sdk` 1.19.6 的 `types.gen.d.ts`（`Event` 的 32 個 type 字面值）。
-  版本不同時，沒處理到的事件會記進 `~/.config/opencode/desk-pet.log`，**每種只記第一次**，
-  照著補 `switch` 就好。那個 log 也是查「plugin 到底有沒有被載入」最快的地方：
-  第一行會是「挂上了：POST …」。
+- **對應表會過時，所以 log 記的是欄位不只是名字。** 第一次看到某種事件時會記下它的
+  資料欄位（`第一次看到 事件 X（栏位 …）`），版本一改，看 log 就知道該改哪裡，不用猜。
+  每種只記一次，日誌不會被刷掉。那個 log 也是查「plugin 到底有沒有被載入」最快的地方：
+  第一行會是「挂上了（V2 2.2.5）：POST …」，括號裡就是它認出來的版本。
+- **要自己驗的時候不用等 agent 跑。** `opencode debug agents --standalone` 會把 server 叫起來、
+  跑一輪 plugin 的 `setup`；再放一支測試用 plugin 去 `ctx.session.create` + `session.synthetic` + `remove`，
+  就能製造出 `execution.started` / `interrupted` / `deleted` 這串事件，完全不用動到模型。
 - `message.part.updated` 這類一秒好幾次的事件刻意不處理，不然桌寵會瘋狂抖動。
 
 ## 已知限制
