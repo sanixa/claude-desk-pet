@@ -101,7 +101,7 @@ foreach ($log in 'tunnel.log', 'collector.log', 'cursor-hook.log') {
 
 # 5. 现在谁在桌宠上
 ''
-'--- 现在上镜的来源（超过 30 分钟没更新就不参与显示）---'
+'--- 桌宠看得到的来源（全部列出来；超过 2 天的桌宠自己会忽略，5 分钟内有更新的才真的上镜）---'
 $found = $false
 Get-ChildItem (Join-Path $RUN 'sessions\*.json') | Sort-Object LastWriteTime | ForEach-Object {
     $found = $true
