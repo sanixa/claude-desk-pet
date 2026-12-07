@@ -70,6 +70,17 @@ foreach ($h in $hosts) {
 $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Desk Pet.lnk'
 Line '开机自动启动' (Test-Path $lnk) $(if (Test-Path $lnk) { "已设定  $lnk" } else { '没设定（手动跑 start-pet.cmd）' })
 
+# 2.55 排程工作：捷径只在登入时触发，被收掉之后真正会把桌宠补回来的是这个
+$t = (schtasks /query /tn DeskPet /v /fo list 2>$null)
+if ($t) {
+    $last = (($t | Select-String 'Last Run Time') -split ':\s+', 2)[1]
+    $code = (($t | Select-String 'Last Result') -split ':\s+', 2)[1]
+    $next = (($t | Select-String 'Next Run Time') -split ':\s+', 2)[1]
+    Line '排程补位' ("$code".Trim() -eq '0') "上次 $("$last".Trim())（结果 $("$code".Trim())）  下次 $("$next".Trim())"
+} else {
+    Line '排程补位' $null '没有 DeskPet 这个排程 —— 被收掉就要自己重起（见 RUNBOOK 第 2 节）'
+}
+
 # 2.6 是不是被人自己关掉的（排程工作会尊重这个记号）
 $off = Join-Path $RUN 'off'
 if (Test-Path $off) {

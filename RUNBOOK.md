@@ -105,7 +105,16 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.C
 > explorer.exe "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Desk Pet.lnk"
 > ```
 >
-> 這樣行程的父親是 explorer（或直接變孤兒），誰重啟都不會波及。
+> **為什麼這樣就脫得掉：決定生死的是 job object，不是父行程。** Windows 的 job 是整組
+> 一起終止的，而且子行程會繼承，所以從工具呼叫裡起的東西就算父親已經死了、變成孤兒，
+> app 收掉那個 job 的時候照樣會被帶走——「變孤兒就安全了」是錯的。走 explorer 這一手，
+> 是讓桌面的 shell（它不在任何 job 裡）去生那個行程，生出來的就不屬於任何 job。
+>
+> 2026-12-07 用 `IsProcessInJob` 量過：桌寵和兩支看守都「不在任何 job」，而 agent 的工具
+> 跑的那個 powershell「在 job 裡」。排程叫起來的桌寵則在 **Task Scheduler 自己的** job 裡，
+> 跟那個 app 無關；但如果你在工作排程器裡對 DeskPet 按「結束」，它會跟著被終止
+> （下一輪十分鐘內自己回來）。
+>
 > 可以用 `check.ps1` 確認：行程還在就對了。
 
 > **捷徑只在「登入」時觸發。** 中途被收掉（app 重啟、被 EDR 收走、當掉）不會自己回來，
@@ -303,7 +312,7 @@ Get-Content $env:USERPROFILE\.claude\desk-pet\collector.log -Tail 10 -Encoding U
 | 症狀 | 多半是 | 怎麼辦 |
 |---|---|---|
 | 桌寵整隻沒出現 | 沒啟動，或用到 Store 的 python | `start-pet.cmd`；看 `pet-error.log` |
-| 本來好好的，突然整組不見 | 從 agent 的工作階段裡起的，app 重啟時被一起收掉 | 用 explorer 開捷徑重起（見第 2 節） |
+| 本來好好的，突然整組不見 | 從 agent 的工作階段裡起的，跟那個 job 一起被收掉（變孤兒也救不了） | 用 explorer 開捷徑重起（見第 2 節）；有排程的話最慢十分鐘會自己補 |
 | 本機 Cursor 沒反應 | hook 沒載入 | 看 `cursor-hook.log` 有沒有新行；Reload Window |
 | 遠端完全沒反應 | 隧道斷了 | 看 `tunnel.log`；一分鐘後看守會自己請遠端清 |
 | 遠端 curl 逾時 | 殘留的 sshd 占著埠 | 等看守自己清，或遠端跑 `fix-tunnel.sh` |
