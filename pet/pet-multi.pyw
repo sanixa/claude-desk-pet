@@ -120,14 +120,26 @@ class BLENDFUNCTION(ctypes.Structure):
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
+WS_EX_TOPMOST = 0x00000008
 ULW_ALPHA = 2
 GA_ROOT = 2
+HWND_TOPMOST = -1
+GW_HWNDNEXT = 2
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010   # 抢回最上层不要顺手偷走焦点
 
 # 64 位 Python 下句柄是指针大小，必须声明类型，否则会被截断成 32 位
 user32.GetDC.restype = wt.HDC
 user32.GetDC.argtypes = [wt.HWND]
 user32.GetAncestor.restype = wt.HWND
 user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.SetWindowPos.restype = wt.BOOL
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.GetTopWindow.restype = wt.HWND
+user32.GetTopWindow.argtypes = [wt.HWND]
+user32.GetWindow.restype = wt.HWND
+user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindowLongW.restype = wt.LONG
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetWindowLongW.restype = wt.LONG
@@ -226,6 +238,38 @@ def window_pid(hwnd):
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return pid.value
+
+
+def window_title(hwnd):
+    buf = ctypes.create_unicode_buffer(120)
+    user32.GetWindowTextW(hwnd, buf, 120)
+    return buf.value
+
+
+def buried_under(hwnd):
+    """从 z 序最上面往下走到自己，回报第一个压在上面的「普通窗」（非 topmost）。
+
+    只认普通窗是刻意的：别人家的 topmost 窗压在上面是合理的（工作列的弹出、输入法、
+    会议工具列），抢过去反而会盖住人家；真正的毛病是「明明是 topmost，却被一般窗压住」，
+    或者旗标整个不见了。最小化的窗也跳过 —— 它还算 visible，但不会盖到任何东西。
+    """
+    me = os.getpid()
+    first = None
+    h = user32.GetTopWindow(None)
+    for _ in range(60):
+        if not h:
+            break
+        if h == hwnd:
+            return None      # 走到自己都没遇到普通窗：没被埋
+        if first is None and user32.IsWindowVisible(h) and not user32.IsIconic(h) \
+                and user32.GetWindowTextLengthW(h) > 0 \
+                and not user32.GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST \
+                and window_pid(h) != me:
+            first = h
+        h = user32.GetWindow(h, GW_HWNDNEXT)
+    if first is None:
+        return None
+    return '%s（%s）' % (window_title(first) or '没有标题', process_name(window_pid(first)) or '?')
 
 
 def agent_is_foreground():
@@ -337,11 +381,15 @@ SERVE_FILES = {
 
 
 def clog(line):
-    """收集器自己的日志；超过 200KB 就重开，不会无限长大。"""
+    """收集器自己的日志；超过 200KB 就轮替，不会无限长大。
+
+    轮替留一代（.old），不要 remove：这个档里绝大多数是来源的状态流水（Cursor 一秒好几行），
+    真正要查的事（像「掉出最上层」）很稀少，直接删掉的话它会被流水冲走，什么都不剩。
+    跟 tunnel.log 同一个教训（2026-12-07）。"""
     try:
         os.makedirs(RUN_DIR, exist_ok=True)
         if os.path.exists(COLLECT_LOG) and os.path.getsize(COLLECT_LOG) > 200000:
-            os.remove(COLLECT_LOG)
+            os.replace(COLLECT_LOG, COLLECT_LOG + '.old')
         with open(COLLECT_LOG, 'a', encoding='utf-8') as f:
             f.write('%s  %s\n' % (time.strftime('%m-%d %H:%M:%S'), line))
     except Exception:
@@ -514,6 +562,7 @@ class Pet:
         self.hop_at = time.time()
         self.hidden = False
         self.dormant = False      # 没有 agent 在跑：退场，但行程留着等它们回来
+        self.was_buried = False   # 上一轮有没有被压住（只在「刚被压住」那一刻记日志）
         self.drag = None
         self.last_alive = time.time()
         self.last_frame = None
@@ -534,6 +583,7 @@ class Pet:
         self.animate()
         self.watch_focus()
         self.watch_hosts()
+        self.watch_top()
 
     # ---------- 布局 ----------
     def build(self):
@@ -843,10 +893,52 @@ class Pet:
             self.hidden = True
         elif not should_hide and self.hidden:
             self.root.deiconify()
-            self.root.attributes('-topmost', True)
+            self.raise_top()   # 不能用 attributes('-topmost', True)：Tk 自己记着「已经是了」，会不做事
             self.hidden = False
             self.last_frame = None  # 重新显示后强制重画一帧
         self.root.after(300, self.watch_focus)
+
+    def raise_top(self):
+        """直接用 SetWindowPos 抢回最上层。
+
+        不走 Tk 的 attributes('-topmost', True)：Tk 会拿自己记的值比对，觉得「已经设过了」
+        就什么都不做 —— 而旗标是被外面弄掉的，Tk 并不知道。SWP_NOACTIVATE 是必须的，
+        不然抢回来的同时会把焦点从你正在打字的窗抢走。
+        """
+        hwnd = self.layer.hwnd()
+        user32.SetWindowPos(hwnd, wt.HWND(HWND_TOPMOST), 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    def watch_top(self):
+        """桌宠要一直在最上层。设一次是不够的 —— 这是 2026-12-10 才查出来的毛病。
+
+        原本只在两个时机设 `-topmost`：建窗的时候，和从隐藏回来的时候。问题是它可以在
+        「一直显示着」的状态下掉掉：锁屏回来、explorer 重启、远端桌面接上又断开，
+        都会让 Windows 重排 z 序；而窗从来没有被隐藏过，watch_focus 那条「重新显示就重设」
+        的路径永远不会跑到，所以一掉就是掉到你自己发现为止（通常是上班机器闲置被锁屏之后）。
+
+        这里每两秒自己查一次真正的 WS_EX_TOPMOST，而不是信 Tk 记的值。只有两种情况才动手：
+        旗标不见了，或者明明还在、却被一般窗压住。压在上面的是谁会记一行 —— 下次就不用猜
+        是哪个程序干的。只在「刚被压住」那一刻记，不然两秒一行会把日志刷掉。
+        """
+        try:
+            if not self.hidden:
+                hwnd = self.layer.hwnd()
+                if not user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST:
+                    why = '旗标整个不见了'
+                else:
+                    above = buried_under(hwnd)
+                    why = '被压在「%s」下面' % above if above else ''
+                if why:
+                    self.raise_top()
+                    if not self.was_buried:
+                        clog('桌宠掉出最上层了（%s），抢回来' % why)
+                    self.was_buried = True
+                else:
+                    self.was_buried = False
+        except Exception as err:
+            clog('查最上层出错：%s' % err)
+        self.root.after(2000, self.watch_top)
 
     def watch_hosts(self):
         # Claude 和 Cursor 都关掉、又没有来源还在发状态，两分钟后桌宠退场。
