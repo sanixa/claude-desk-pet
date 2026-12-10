@@ -88,7 +88,8 @@ if (Test-Path $off) {
 }
 
 # 4. 日志
-foreach ($log in 'tunnel.log', 'collector.log', 'cursor-hook.log') {
+# events.log 是稀有事件（掉出最上层、拒掉一笔…），跟被来源刷爆的 collector.log 分开放
+foreach ($log in 'tunnel.log', 'events.log', 'collector.log', 'cursor-hook.log') {
     $p = Join-Path $RUN $log
     if (Test-Path $p) {
         $last = Get-Content $p -Tail 1 -Encoding UTF8

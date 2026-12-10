@@ -59,7 +59,8 @@ powershell -ExecutionPolicy Bypass -File <安裝目錄>\check.ps1
 
 | 檔 | 看什麼 |
 |---|---|
-| `collector.log` | 遠端送進來的每一筆，和被拒的原因 |
+| `events.log` | **稀有事件**：掉出最上層、拒掉一筆、收集器起來了。查問題先看這個 |
+| `collector.log` | 狀態流水（連續重複的只記一次）。18 分鐘就輪一輪，別指望它留著昨天的事 |
 | `tunnel.log` | 隧道接上／斷掉／埠被占 |
 | `cursor-hook.log` | 本機 Cursor 的 hook 有沒有進來（遠端的那份在遠端） |
 | `pet-error.log` | 桌寵自己炸了才會有 |
@@ -313,6 +314,8 @@ tail -5 ~/.cursor/desk-pet/state/cursor-hook.log; tail -5 ~/.config/opencode/des
 
 ```powershell
 Get-Content $env:USERPROFILE\.claude\desk-pet\collector.log -Tail 10 -Encoding UTF8
+# 出事的時候先看這個：稀有事件都在這，不會被狀態流水沖掉
+Get-Content $env:USERPROFILE\.claude\desk-pet\events.log -Tail 10 -Encoding UTF8
 ```
 
 ---
@@ -323,7 +326,7 @@ Get-Content $env:USERPROFILE\.claude\desk-pet\collector.log -Tail 10 -Encoding U
 |---|---|---|
 | 桌寵整隻沒出現 | 沒啟動，或用到 Store 的 python | `start-pet.cmd`；看 `pet-error.log` |
 | 本來好好的，突然整組不見 | 從 agent 的工作階段裡起的，跟那個 job 一起被收掉（變孤兒也救不了） | 用 explorer 開捷徑重起（見第 2 節）；有排程的話最慢十分鐘會自己補 |
-| 桌寵被視窗蓋住 | 最上層的旗標被外面弄掉了（多半是閒置鎖屏回來之後） | 它自己兩秒內搶回來；一直壓著就看 `collector.log` 的「掉出最上层」那行，裡面寫了壓著它的是誰 |
+| 桌寵被視窗蓋住 | 最上層的旗標被外面弄掉了（多半是閒置鎖屏回來之後） | 它自己兩秒內搶回來；一直壓著就看 `events.log` 的「掉出最上层」那行，裡面寫了壓著它的是誰 |
 | 本機 Cursor 沒反應 | hook 沒載入 | 看 `cursor-hook.log` 有沒有新行；Reload Window |
 | 遠端完全沒反應 | 隧道斷了 | 看 `tunnel.log`；一分鐘後看守會自己請遠端清 |
 | 遠端 curl 逾時 | 殘留的 sshd 占著埠 | 等看守自己清，或遠端跑 `fix-tunnel.sh` |

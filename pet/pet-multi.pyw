@@ -367,7 +367,8 @@ def _collect_port():
 
 COLLECT_PORT = _collect_port()
 MAX_BODY = 16 * 1024
-COLLECT_LOG = os.path.join(RUN_DIR, 'collector.log')
+COLLECT_LOG = os.path.join(RUN_DIR, 'collector.log')   # 来源的状态流水
+EVENT_LOG = os.path.join(RUN_DIR, 'events.log')        # 稀有事件：跟流水分开，才冲不掉
 STANDALONE = os.path.dirname(HERE)
 SERVE_FILES = {
     '/install': (os.path.join(STANDALONE, 'remote', 'install.sh'), 'text/x-shellscript'),
@@ -380,18 +381,84 @@ SERVE_FILES = {
 }
 
 
-def clog(line):
-    """收集器自己的日志；超过 200KB 就轮替，不会无限长大。
+_log_lock = threading.Lock()   # 收集器那条线和桌宠这条线都会写
+_flow = {'last': '', 'dup': 0}   # 流水：上一行是什么、后面连续重复了几次
+_events = {}                     # 事件：kind → (上次写出去的时间, 省下来的次数)
 
-    轮替留一代（.old），不要 remove：这个档里绝大多数是来源的状态流水（Cursor 一秒好几行），
-    真正要查的事（像「掉出最上层」）很稀少，直接删掉的话它会被流水冲走，什么都不剩。
-    跟 tunnel.log 同一个教训（2026-12-07）。"""
+
+def _rotate(path):
+    """超过 200KB 就轮替，留一代（.old）。
+
+    不要 remove：真正要查的事很稀少，整个删掉就什么都不剩 —— tunnel.log 同一个教训（2026-12-07）。
+    """
+    if os.path.exists(path) and os.path.getsize(path) > 200000:
+        os.replace(path, path + '.old')
+
+
+def _write(path, lines):
+    os.makedirs(RUN_DIR, exist_ok=True)
+    _rotate(path)
+    now = time.strftime('%m-%d %H:%M:%S')
+    with open(path, 'a', encoding='utf-8') as f:
+        for line in lines:
+            f.write('%s  %s\n' % (now, line))
+
+
+def clog(line):
+    """来源的状态流水。连续重复的不重复写。
+
+    2026-12-10 量到的：80% 的行跟上一行逐字相同（光一行「在读 573456.txt」就 1430 次），
+    11KB/分钟，200KB 上限 18 分钟冲掉一轮 —— 一天发生一次的事根本等不到你来看。
+    所以同一行连着来只记一次，等内容变了再补一句重复了几次，信息不会掉。
+    稀有的事件不走这里，走 elog 写 events.log：这边被刷成什么样都冲不到那边。
+    """
     try:
-        os.makedirs(RUN_DIR, exist_ok=True)
-        if os.path.exists(COLLECT_LOG) and os.path.getsize(COLLECT_LOG) > 200000:
-            os.replace(COLLECT_LOG, COLLECT_LOG + '.old')
-        with open(COLLECT_LOG, 'a', encoding='utf-8') as f:
-            f.write('%s  %s\n' % (time.strftime('%m-%d %H:%M:%S'), line))
+        with _log_lock:
+            if line == _flow['last']:
+                _flow['dup'] += 1
+                return
+            pending = _flow['dup']
+            _flow['last'], _flow['dup'] = line, 0
+            _write(COLLECT_LOG, (['（上面那行又重复了 %d 次）' % pending] if pending else []) + [line])
+    except Exception:
+        pass
+
+
+def clog_flush():
+    """把攒着的重复次数写出去。
+
+    不然来源一安静下来，最后那一串重复要等到下一笔状态进来才会被记 —— 行程先结束的话
+    就谁也看不到了。桌宠那边每 30 秒叫一次（watch_hosts）。
+    """
+    try:
+        with _log_lock:
+            if _flow['dup']:
+                _write(COLLECT_LOG, ['（上面那行又重复了 %d 次）' % _flow['dup']])
+                _flow['dup'] = 0
+    except Exception:
+        pass
+
+
+def elog(line, kind=None, gap=60):
+    """稀有事件写自己的档：收集器起来了、拒掉一笔、桌宠掉出最上层这类。
+
+    跟流水分开是重点 —— 流水会被来源刷爆（见 clog），事件档一天也写不了几行，
+    所以要查的时候它还在。给了 kind 的话，同一种在 gap 秒内只记一行，省下来的次数
+    下次一起报：像「拒掉一笔」这种撞档错误会一阵一阵来，一次一行照样会把档刷掉。
+    """
+    try:
+        with _log_lock:
+            extra = ''
+            if kind:
+                at, n = _events.get(kind, (0.0, 0))
+                now = time.time()
+                if now - at < gap:
+                    _events[kind] = (at, n + 1)
+                    return
+                if n:
+                    extra = '（上次之后同一种又 %d 次）' % n
+                _events[kind] = (now, 0)
+            _write(EVENT_LOG, [line + extra])
     except Exception:
         pass
 
@@ -458,7 +525,7 @@ class Collector(http.server.BaseHTTPRequestHandler):
                 self.reply(200, body.replace(b'__PORT__', str(COLLECT_PORT).encode()), served[1])
                 return
             except OSError as err:
-                clog('给不出 %s：%s' % (self.path, err))
+                elog('给不出 %s：%s' % (self.path, err), kind='给不出档案')
                 self.reply(404, {'ok': False})
                 return
         if self.path.split('?')[0] not in ('/', ''):
@@ -475,7 +542,7 @@ class Collector(http.server.BaseHTTPRequestHandler):
                 raise ValueError('body 长度 %s 不合规' % size)
             note = accept(json.loads(self.rfile.read(size).decode('utf-8', 'replace')))
         except Exception as err:
-            clog('拒掉一笔：%s' % err)
+            elog('拒掉一笔：%s' % err, kind='拒掉一笔')
             self.reply(400, {'ok': False, 'error': str(err)})
             return
         clog(note)
@@ -489,11 +556,11 @@ def start_collector():
     try:
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', COLLECT_PORT), Collector)
     except OSError as err:
-        clog('收集器起不来（%d 被占用？）：%s' % (COLLECT_PORT, err))
+        elog('收集器起不来（%d 被占用？）：%s' % (COLLECT_PORT, err))
         return None
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    clog('收集器在 127.0.0.1:%d 等远端来报' % COLLECT_PORT)
+    elog('收集器在 127.0.0.1:%d 等远端来报' % COLLECT_PORT)
     return srv
 
 
@@ -932,18 +999,19 @@ class Pet:
                 if why:
                     self.raise_top()
                     if not self.was_buried:
-                        clog('桌宠掉出最上层了（%s），抢回来' % why)
+                        elog('桌宠掉出最上层了（%s），抢回来' % why, kind='掉出最上层')
                     self.was_buried = True
                 else:
                     self.was_buried = False
         except Exception as err:
-            clog('查最上层出错：%s' % err)
+            elog('查最上层出错：%s' % err, kind='查最上层出错')
         self.root.after(2000, self.watch_top)
 
     def watch_hosts(self):
         # Claude 和 Cursor 都关掉、又没有来源还在发状态，两分钟后桌宠退场。
         # 退场 ≠ 退出行程：开机自动启动时登入还没开 agent，真退出就再也回不来了。
         # 醒来由 poll() 和这里一起管（有人发状态立刻醒，纯粹开了 app 最多等 30 秒）。
+        clog_flush()   # 流水攒着的重复次数，定期吐出来（来源安静下来也不会漏）
         fresh = any(time.time() - r[0] < 300 for r in self.live)
         if fresh or host_running():
             self.last_alive = time.time()
