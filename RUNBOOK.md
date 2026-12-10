@@ -326,6 +326,7 @@ Get-Content $env:USERPROFILE\.claude\desk-pet\events.log -Tail 10 -Encoding UTF8
 |---|---|---|
 | 桌寵整隻沒出現 | 沒啟動，或用到 Store 的 python | `start-pet.cmd`；看 `pet-error.log` |
 | 本來好好的，突然整組不見 | 從 agent 的工作階段裡起的，跟那個 job 一起被收掉（變孤兒也救不了） | 用 explorer 開捷徑重起（見第 2 節）；有排程的話最慢十分鐘會自己補 |
+| 氣泡停在舊狀態／遠端說 `回报被拒 HTTP 503` | 狀態檔被占著，重試完還是寫不進去（防毒常見） | 看 `events.log` 的「状态档写不进去」；下一筆狀態就會補上，連續出現才要查是誰占著 |
 | 桌寵被視窗蓋住 | 最上層的旗標被外面弄掉了（多半是閒置鎖屏回來之後） | 它自己兩秒內搶回來；一直壓著就看 `events.log` 的「掉出最上层」那行，裡面寫了壓著它的是誰 |
 | 本機 Cursor 沒反應 | hook 沒載入 | 看 `cursor-hook.log` 有沒有新行；Reload Window |
 | 遠端完全沒反應 | 隧道斷了 | 看 `tunnel.log`；一分鐘後看守會自己請遠端清 |

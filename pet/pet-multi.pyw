@@ -334,14 +334,21 @@ def read_all():
     """读所有来源的状态文件，按修改时间从旧到新排；顺手清掉两天前的旧文件。
     每项是 (修改时间, 来源, 内容, 文件路径)。"""
     out, now = [], time.time()
+    for t in glob.glob(os.path.join(SESSIONS, '*.tmp')):
+        try:
+            if now - os.path.getmtime(t) > 3600:
+                os.remove(t)   # 写一半被砍掉留下的暂存档，别一直堆着
+        except OSError:
+            pass
     for p in glob.glob(os.path.join(SESSIONS, '*.json')):
         try:
             mtime = os.path.getmtime(p)
             if now - mtime > 2 * 86400:
                 os.remove(p)
                 continue
-            with open(p, encoding='utf-8') as f:
-                data = json.load(f)
+            with open(p, 'rb') as f:
+                raw = f.read()        # 一次读完就关掉：开着的时间越短，写那边越不会撞到
+            data = json.loads(raw.decode('utf-8', 'replace'))
             if not isinstance(data, dict):
                 continue
             out.append((mtime, source_of(p, data), data, p))
@@ -469,6 +476,50 @@ def clean(value, limit):
     return s.strip()[:limit]
 
 
+_write_lock = threading.Lock()   # 收集器是多线程的，同一个会话别两条线一起写
+
+
+def _save(path, record):
+    """把状态落地。撞档就短暫重试，回传试了几次。
+
+    Windows 上 os.replace 盖不过「别的行程正开着的档」：桌宠每秒都在读 sessions/*.json，
+    Python 的 open 没给 FILE_SHARE_DELETE，所以刚好撞上就是 WinError 5；防毒扫到那个档
+    也会变 WinError 32。读的那一下只有几毫秒，所以等一下再试就过了 —— 2026-12-10 实测
+    13 分钟内撞了 9 次，每次都是这样掉掉的。
+    .tmp 带上线程 id：不然两条线同时进来会写同一个暂存档（那是 Errno 13 的来源）。
+    """
+    tmp = '%s.%d.tmp' % (path, threading.get_ident())
+    last = None
+    with _write_lock:
+        for n in range(1, 7):          # 最多 6 次，等 0.02~0.12 秒，总共不到半秒
+            try:
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump(record, f, ensure_ascii=False)
+                os.replace(tmp, path)
+                return n
+            except OSError as err:
+                last = err
+                time.sleep(0.02 * n)
+        try:
+            os.remove(tmp)             # 别留一地 .tmp
+        except OSError:
+            pass
+    raise last
+
+
+def _drop(path):
+    """清掉状态档，一样会撞档（桌宠正在读），所以也要重试。"""
+    for n in range(1, 7):
+        try:
+            os.remove(path)
+            return n
+        except FileNotFoundError:
+            return n                   # 本来就没有，算清掉了
+        except OSError:
+            time.sleep(0.02 * n)
+    return 0                           # 清不掉：留给两天后的自动清理
+
+
 def accept(payload):
     """把收到的 JSON 落成状态文件，回一句给日志看的话；格式不对就抛 ValueError。
     对面是远端机器，所有字段都当不可信：来源要在白名单里、id 过滤成安全文件名、文字截短。"""
@@ -481,10 +532,8 @@ def accept(payload):
     path = os.path.join(SESSIONS, '%s-%s.json' % (source, sid))
     os.makedirs(SESSIONS, exist_ok=True)
     if payload.get('gone'):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        if not _drop(path):
+            elog('清不掉 %s（一直被占着）' % os.path.basename(path), kind='清不掉状态档')
         return '%s-%s 结束，清掉状态' % (source, sid)
     state = clean(payload.get('state'), 20)
     if state not in SPRITES:
@@ -498,10 +547,10 @@ def accept(payload):
         'sound': payload.get('sound') if payload.get('sound') in ('done', 'error') else None,
         'remote': True,
     }
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(record, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    tries = _save(path, record)   # 写不进去会抛 OSError，do_POST 那边回 503
+    if tries > 1:
+        elog('状态档撞档，第 %d 次才写进去（%s）' % (tries, os.path.basename(path)),
+             kind='状态档撞档', gap=300)
     return '%s-%s → %s / %s' % (source, sid, state, record['text'])
 
 
@@ -541,6 +590,11 @@ class Collector(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True   # 没读 body，这条连接不能再用
                 raise ValueError('body 长度 %s 不合规' % size)
             note = accept(json.loads(self.rfile.read(size).decode('utf-8', 'replace')))
+        except OSError as err:
+            # 这是我们自己写不进去，不是对面送错 —— 回 400 会让远端以为是它的错，查错方向就歪了
+            elog('状态档写不进去（重试完还是不行）：%s' % err, kind='状态档写不进去')
+            self.reply(503, {'ok': False, 'error': 'cannot write state'})
+            return
         except Exception as err:
             elog('拒掉一笔：%s' % err, kind='拒掉一笔')
             self.reply(400, {'ok': False, 'error': str(err)})
